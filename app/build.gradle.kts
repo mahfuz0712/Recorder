@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Bump ONLY this when you release (tag the GitHub release with the same number)
+// Version is sourced from the repository-root metadata.json.
 val metadata = groovy.json.JsonSlurper().parse(file("../metadata.json")) as Map<*, *>
 val appVersionName = metadata["version"] as String
 require(Regex("^\\d+\\.\\d+\\.\\d+$").matches(appVersionName)) { "metadata.json version must use MAJOR.MINOR.PATCH" }
