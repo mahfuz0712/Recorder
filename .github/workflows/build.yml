@@ -1,21 +1,88 @@
-name: Build APK
+name: Android CI & Release
 on:
   push:
+  pull_request:
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: Build type
+        required: true
+        default: debug
+        type: choice
+        options: [debug, release, both]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - name: Validate metadata and select build
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_NAME="$(python3 -c 'import json; print(json.load(open("metadata.json"))["name"])')"
+          VERSION="$(python3 -c 'import json; print(json.load(open("metadata.json"))["version"])')"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid metadata.json version"; exit 1; }
+          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "apk_name=recorder-$VERSION.apk" >> "$GITHUB_OUTPUT"
+          BUILD_TYPE=debug; PUBLISH=false
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then BUILD_TYPE="${{ inputs.build_type }}"
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_NAME" == "main" ]]; then
+            set +e; git ls-remote --exit-code --tags origin "refs/tags/$VERSION" "refs/tags/v$VERSION" >/dev/null; TAG_STATUS=$?; set -e
+            if [[ "$TAG_STATUS" -eq 2 ]]; then BUILD_TYPE=release; PUBLISH=true
+            elif [[ "$TAG_STATUS" -ne 0 ]]; then exit "$TAG_STATUS"; fi
+          fi
+          if [[ "$BUILD_TYPE" == release || "$BUILD_TYPE" == both ]] && [[ "$PUBLISH" == false ]]; then
+            set +e; git ls-remote --exit-code --tags origin "refs/tags/$VERSION" "refs/tags/v$VERSION" >/dev/null; TAG_STATUS=$?; set -e
+            if [[ "$TAG_STATUS" -eq 2 ]]; then PUBLISH=true
+            elif [[ "$TAG_STATUS" -ne 0 ]]; then exit "$TAG_STATUS"; fi
+          fi
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
+        with: {distribution: temurin, java-version: 17}
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.7
-      - run: gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Recorder-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+        with: {gradle-version: "8.9"}
+      - name: Prepare release signing key
+        if: steps.plan.outputs.build_type == 'release' || steps.plan.outputs.build_type == 'both'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RECORDER_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "::error::Missing RECORDER_KEYSTORE_BASE64"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/release-signing"
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-signing/release.jks"
+          echo "RELEASE_KEYSTORE_PATH=$RUNNER_TEMP/release-signing/release.jks" >> "$GITHUB_ENV"
+      - name: Build debug APK
+        if: steps.plan.outputs.build_type == 'debug' || steps.plan.outputs.build_type == 'both'
+        run: gradle assembleDebug --stacktrace
+      - name: Upload debug APK
+        if: steps.plan.outputs.build_type == 'debug' || steps.plan.outputs.build_type == 'both'
+        uses: actions/upload-artifact@v4
+        with: {name: recorder-debug, path: app/build/outputs/apk/debug/*.apk, if-no-files-found: error}
+      - name: Build signed release APK
+        if: steps.plan.outputs.build_type == 'release' || steps.plan.outputs.build_type == 'both'
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RECORDER_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RECORDER_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RECORDER_KEY_PASSWORD }}
+        run: |
+          test -n "$RELEASE_STORE_PASSWORD" || { echo "::error::Missing RECORDER_KEYSTORE_PASSWORD"; exit 1; }
+          test -n "$RELEASE_KEY_ALIAS" || { echo "::error::Missing RECORDER_KEY_ALIAS"; exit 1; }
+          test -n "$RELEASE_KEY_PASSWORD" || { echo "::error::Missing RECORDER_KEY_PASSWORD"; exit 1; }
+          gradle assembleRelease --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/release/*.apk "dist/${{ steps.plan.outputs.apk_name }}"
+      - name: Upload release APK artifact
+        if: steps.plan.outputs.build_type == 'release' || steps.plan.outputs.build_type == 'both'
+        uses: actions/upload-artifact@v4
+        with: {name: recorder-release, path: dist/*.apk, if-no-files-found: error}
+      - name: Publish GitHub Release
+        if: steps.plan.outputs.publish == 'true' && (steps.plan.outputs.build_type == 'release' || steps.plan.outputs.build_type == 'both')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.plan.outputs.version }}" "dist/${{ steps.plan.outputs.apk_name }}" --title "${{ steps.plan.outputs.app_name }} ${{ steps.plan.outputs.version }}" --notes "Automated signed Android release."
